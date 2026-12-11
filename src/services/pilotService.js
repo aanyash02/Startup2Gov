@@ -1,0 +1,409 @@
+import { supabase } from "../lib/supabaseClient";
+
+// ==========================================
+// PILOT & KPI TRACKING SERVICE
+// Supabase version
+// ==========================================
+
+// Convert database row ΓåÆ format used by frontend
+function mapPilot(pilot,
+  startupName = "",
+  kpis = [],
+  milestones = [],
+  metricsHistory = []) {
+  return {
+    id: pilot.id,
+    challengeId: pilot.challenge_id,
+    challengeTitle: pilot.challenges?.title || "",
+    startupName: startupName || "",
+    solutionTitle: pilot.solution_title || "",
+    department: pilot.challenges?.department || "",
+
+    startDate: pilot.start_date,
+    endDate: pilot.end_date,
+
+    budgetAllocated: Number(pilot.budget_allocated || 0),
+    budgetSpent: Number(pilot.budget_spent || 0),
+
+    status: pilot.status,
+    health: pilot.health,
+    overallProgress: pilot.overall_progress,
+
+    kpis: kpis.map((kpi) => ({
+      id: kpi.id,
+      name: kpi.name,
+      target: Number(kpi.target ?? 0),
+      current: Number(kpi.current_value ?? 0),
+      unit: kpi.unit || "",
+      status: kpi.status || "",
+    })),
+
+    milestones: milestones.map((milestone) => ({
+      id: milestone.id,
+      title: milestone.title,
+      dueDate: milestone.due_date,
+      completed: milestone.completed,
+      amount: Number(milestone.amount || 0),
+      paymentStatus: milestone.payment_status || "Pending",
+      txHash: milestone.tx_hash || "",
+    })),
+    // Metrics history will be connected later
+  metricsHistory: metricsHistory.map((metric) => ({
+    week: metric.week,
+    targetEff: Number(metric.target_eff ?? 0),
+    actualEff: Number(metric.actual_eff ?? 0),
+    binsActive: Number(metric.bins_active ?? 0),
+  })),
+  };
+}
+
+// ==========================================
+// GET ALL PILOTS
+// ==========================================
+
+export async function getPilots() {
+  // Get pilots + challenge information
+  const { data: pilots, error: pilotError } = await supabase
+    .from("pilots")
+    .select(`
+      *,
+      challenges (
+        title,
+        department
+      )
+    `)
+    .order("id", { ascending: true });
+
+  if (pilotError) {
+    console.error("Error fetching pilots:", pilotError);
+    throw pilotError;
+  }
+
+  if (!pilots || pilots.length === 0) {
+    return [];
+  }
+
+  const pilotIds = pilots.map((pilot) => pilot.id);
+
+  // ==========================================
+  // GET STARTUPS
+  // ==========================================
+
+  const startupIds = pilots
+    .map((pilot) => pilot.startup_id)
+    .filter(Boolean);
+
+  let startups = [];
+
+  if (startupIds.length > 0) {
+    const { data: startupData, error: startupError } = await supabase
+      .from("startups")
+      .select("id, startup_name")
+      .in("id", startupIds);
+
+    if (startupError) {
+      console.error("Error fetching startups:", startupError);
+      throw startupError;
+    }
+
+    startups = startupData || [];
+  }
+
+  // ==========================================
+  // GET KPIs
+  // ==========================================
+
+  const { data: kpis, error: kpiError } = await supabase
+    .from("pilot_kpis")
+    .select("*")
+    .in("pilot_id", pilotIds);
+
+  if (kpiError) {
+    console.error("Error fetching pilot KPIs:", kpiError);
+    throw kpiError;
+  }
+
+  // ==========================================
+  // GET MILESTONES
+  // ==========================================
+
+  const { data: milestones, error: milestoneError } = await supabase
+    .from("pilot_milestones")
+    .select("*")
+    .in("pilot_id", pilotIds);
+  const { data: metricsHistory, error: metricsError } = await supabase
+  .from("pilot_metrics_history")
+  .select("*")
+  .in("pilot_id", pilotIds)
+  .order("id", { ascending: true });
+
+if (metricsError) {
+  console.error("Error fetching pilot metrics:", metricsError);
+  throw metricsError;
+}
+  if (milestoneError) {
+    console.error("Error fetching pilot milestones:", milestoneError);
+    throw milestoneError;
+  }
+
+  // ==========================================
+  // COMBINE ALL DATA
+  // ==========================================
+
+  return pilots.map((pilot) => {
+    const pilotStartup = startups.find(
+      (startup) => startup.id === pilot.startup_id
+    );
+
+    const pilotKpis = (kpis || []).filter(
+      (kpi) => kpi.pilot_id === pilot.id
+    );
+
+    const pilotMilestones = (milestones || []).filter(
+      (milestone) => milestone.pilot_id === pilot.id
+    );
+
+    const pilotMetrics = (metricsHistory || []).filter(
+      (metric) => metric.pilot_id === pilot.id
+    );
+
+    return mapPilot(
+  pilot,
+  pilotStartup?.startup_name || "",
+  pilotKpis,
+  pilotMilestones,
+  pilotMetrics
+  );
+  });
+}
+
+// ==========================================
+// SAVE PILOTS
+// ==========================================
+
+export async function savePilots(pilots) {
+  return pilots;
+}
+
+// ==========================================
+// TOGGLE MILESTONE
+// ==========================================
+
+export async function toggleMilestone(pilotId, milestoneId) {
+  // Get current milestone
+  const { data: milestone, error: fetchError } = await supabase
+    .from("pilot_milestones")
+    .select("completed")
+    .eq("id", milestoneId)
+    .eq("pilot_id", pilotId)
+    .single();
+
+  if (fetchError) {
+    console.error("Error fetching milestone:", fetchError);
+    throw fetchError;
+  }
+
+  // Toggle completed state
+  const { error: updateError } = await supabase
+    .from("pilot_milestones")
+    .update({
+      completed: !milestone.completed,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", milestoneId)
+    .eq("pilot_id", pilotId);
+
+  if (updateError) {
+    console.error("Error updating milestone:", updateError);
+    throw updateError;
+  }
+
+  // Get all milestones
+  const { data: allMilestones, error: milestonesError } = await supabase
+    .from("pilot_milestones")
+    .select("completed")
+    .eq("pilot_id", pilotId);
+
+  if (milestonesError) {
+    console.error("Error fetching milestones:", milestonesError);
+    throw milestonesError;
+  }
+
+  // Calculate progress
+  const completedCount = allMilestones.filter(
+    (m) => m.completed
+  ).length;
+
+  const progress =
+    allMilestones.length > 0
+      ? Math.round((completedCount / allMilestones.length) * 100)
+      : 0;
+
+  // Update pilot progress
+  const { error: pilotUpdateError } = await supabase
+    .from("pilots")
+    .update({
+      overall_progress: progress,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", pilotId);
+
+  if (pilotUpdateError) {
+    console.error("Error updating pilot progress:", pilotUpdateError);
+    throw pilotUpdateError;
+  }
+
+  // Return fresh data
+  return getPilots();
+}
+
+// ==========================================
+// DISBURSE MILESTONE PAYMENT
+// ==========================================
+
+export async function disburseMilestonePayment(pilotId, milestoneId) {
+  const { data: milestone, error: fetchError } = await supabase
+    .from("pilot_milestones")
+    .select("*")
+    .eq("id", milestoneId)
+    .eq("pilot_id", pilotId)
+    .single();
+
+  if (fetchError) {
+    console.error("Error fetching milestone:", fetchError);
+    throw fetchError;
+  }
+
+  if (!milestone.completed) {
+    throw new Error("Milestone must be signed off before payment.");
+  }
+
+  if (milestone.payment_status === "Paid") {
+    throw new Error("Payment has already been disbursed.");
+  }
+
+  const txHash =
+    "PFMS-TXN-" +
+    Math.floor(10000 + Math.random() * 90000);
+
+  const { error: updateError } = await supabase
+    .from("pilot_milestones")
+    .update({
+      payment_status: "Paid",
+      tx_hash: txHash,
+      updated_at: new Date().toISOString(),
+    })
+    .eq("id", milestoneId)
+    .eq("pilot_id", pilotId);
+
+  if (updateError) {
+    console.error("Error disbursing payment:", updateError);
+    throw updateError;
+  }
+
+  return getPilots();
+}
+// ==========================================
+// GENERATE PILOT CERTIFICATE
+// ==========================================
+
+export async function generatePilotCertificate(pilotId) {
+  // 1. Get pilot details
+  const { data: pilot, error: pilotError } = await supabase
+    .from("pilots")
+    .select(`
+      *,
+      challenges (
+        title,
+        department
+      )
+    `)
+    .eq("id", pilotId)
+    .single();
+
+  if (pilotError) {
+    console.error("Error fetching pilot:", pilotError);
+    throw pilotError;
+  }
+
+  if (!pilot) {
+    throw new Error("Pilot not found.");
+  }
+
+  // 2. Get startup details
+  let startupName = "Unknown Startup";
+
+  if (pilot.startup_id) {
+    const { data: startup, error: startupError } = await supabase
+      .from("startups")
+      .select("startup_name")
+      .eq("id", pilot.startup_id)
+      .single();
+
+    if (!startupError && startup) {
+      startupName = startup.startup_name;
+    }
+  }
+
+  // 3. Get milestones
+  const { data: milestones, error: milestoneError } = await supabase
+    .from("pilot_milestones")
+    .select("*")
+    .eq("pilot_id", pilotId);
+
+  if (milestoneError) {
+    console.error("Error fetching milestones:", milestoneError);
+    throw milestoneError;
+  }
+
+  const completedMilestones =
+    milestones?.filter((m) => m.completed).length || 0;
+
+  const totalMilestones = milestones?.length || 0;
+
+  // 4. Check whether all milestones are completed
+  if (
+    totalMilestones === 0 ||
+    completedMilestones !== totalMilestones
+  ) {
+    throw new Error(
+      "All milestones must be completed before generating the certificate."
+    );
+  }
+
+  // 5. Generate unique certificate ID
+  const certificateId =
+    "S2G-PILOT-" +
+    String(pilotId).padStart(6, "0") +
+    "-" +
+    Date.now().toString().slice(-6);
+
+  // 6. Generate verification value
+  const verificationHash =
+    `${certificateId}-${pilotId}-${pilot.startup_id || ""}-${pilot.solution_title || ""}`;
+
+  // 7. Save certificate in Supabase
+  const { data: certificate, error: certificateError } =
+    await supabase
+      .from("pilot_certificates")
+      .insert({
+        certificate_id: certificateId,
+        pilot_id: pilotId,
+        startup_id: pilot.startup_id,
+        startup_name: startupName,
+        solution_title: pilot.solution_title || "",
+        department: pilot.challenges?.department || "",
+        issue_date: new Date().toISOString().split("T")[0],
+        status: "Verified",
+        verification_hash: verificationHash
+      })
+      .select()
+      .single();
+
+  if (certificateError) {
+    console.error("Error creating certificate:", certificateError);
+    throw certificateError;
+  }
+
+  return certificate;
+}
